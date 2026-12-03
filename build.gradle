@@ -3,5 +3,5 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose' version '2.4.20' apply false
     // A commit of wdk-core-kotlin's feat/bare-stow-core, built by JitPack. It becomes the tag
     // v1.0.0-beta.1 when that branch is merged and tagged.
-    id 'to.tether.wdk.core' version 'fb87ae1558' apply false
+    id 'to.tether.wdk.core' version '4ac584e51e' apply false
 }
