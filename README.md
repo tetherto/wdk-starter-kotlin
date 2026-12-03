@@ -1,6 +1,6 @@
 # WDK Starter Kotlin
 
-A sample Android wallet app built with [Tether WDK](https://github.com/tetherto/wdk-core-kotlin) (Wallet Development Kit). This app demonstrates how to integrate `wdk-core-kotlin` into a Jetpack Compose Android application, supporting both **Ethereum (Sepolia testnet)** and **Bitcoin (testnet)**.
+A sample Android wallet app built with [Tether WDK](https://github.com/tetherto/wdk-core-kotlin) (Wallet Development Kit). It shows how to add `wdk-core-kotlin` to a Jetpack Compose app through its Gradle plugin, with wallets for **Ethereum (Sepolia testnet)** and **Bitcoin (testnet4)**.
 
 For the broader WDK ecosystem, see the [WDK documentation](https://docs.wdk.tether.io/).
 
@@ -8,74 +8,127 @@ For the broader WDK ecosystem, see the [WDK documentation](https://docs.wdk.teth
 
 - Create a new wallet with a 12-word seed phrase
 - Import an existing wallet from a mnemonic
-- View balances for ETH (Sepolia) and BTC (Testnet)
+- View balances for ETH (Sepolia) and BTC (testnet4)
 - Send transactions on both networks with fee estimation
 - Receive funds via QR code and address display
 - Sign and verify messages with your private key
+- A deadline on every call, Cancel on the loading overlay, and the wallet opened again by itself when the worklet stops
 - Dark theme UI built with Jetpack Compose and Material 3
 
 ## Prerequisites
 
-- **Android Studio** Koala Feature Drop (2024.1.2) or newer
-- **JDK 17**
-- **Android SDK 35** (compileSdk)
-- **Android Emulator** or physical device running API 33+
-- **Node.js 22.21+ or 24.9+** (for building the WDK worklet bundle — the pinned `@tetherto/wdk-worklet-bundler` declares `^22.21.0 || >=24.9.0`, so Node 23 and Node 24.0 to 24.8 are outside the supported range. Building with an older Node version fails with a confusing `rolldown` native-binding error rather than a clear version-mismatch message.)
+- **Android Studio** with support for Android Gradle Plugin 9.3
+- **JDK 17 or newer** (the build here ran on JDK 21)
+- **Android SDK 36** (compileSdk)
+- **An emulator or device with Android 10 (API 29) or newer**, arm64-v8a or x86_64. 32-bit devices are not supported in the beta.
+- **Node.js 22.21+ or 24.9+** with npm, to generate the worklet at build time (the WDK bundler declares `^22.21.0 || >=24.9.0`)
+- **macOS or Linux.** On Windows, build inside WSL.
 
 ## Project Setup
 
-This project references `wdk-core-kotlin` as a local Gradle module. The expected directory layout:
-
-```
-Tether/
-  wdk-core-kotlin/     # The WDK core library
-  wdk-starter-kotlin/  # This starter app
-```
-
-### First-Time Setup
-
-1. **Clone both repos** side by side at the matching release tag (see the layout above). Starter `v0.9.0` builds against `wdk-core-kotlin` `v0.9.0`:
-
-   ```bash
-   git clone --branch v0.9.0 https://github.com/tetherto/wdk-core-kotlin.git
-   git clone --branch v0.9.0 https://github.com/tetherto/wdk-starter-kotlin.git
-   ```
-
-   The starter builds whatever is checked out in `../wdk-core-kotlin`; Gradle does not enforce the version, so keep both repos on the same tag. The `main` branches may be ahead of the release.
-
-2. **Open in Android Studio**: Open the `wdk-starter-kotlin` folder in Android Studio. Gradle sync will automatically pick up the local `wdk-core-kotlin` module.
-
-3. **Run the app**: Select a device/emulator (API 33+) and press Run.
-
-The first build takes a while: the `wdk-core-kotlin` module automatically installs its JS dependencies, generates the WDK worklet bundle (Node.js required), and downloads the BareKit runtime (jar + native libraries, a few hundred MB, one-time) from the [bare-kit releases](https://github.com/holepunchto/bare-kit/releases). It fetches the newest BareKit **2.x** release with the **V8** engine; BareKit 3.x releases publish no prebuilds and cannot be used with this line. Before anything is extracted, the download is checked against the SHA-256 digest GitHub reports for that release asset; a mismatch fails the build and leaves `../wdk-core-kotlin/libs/bare-kit/` untouched. Subsequent builds reuse all of it.
-
-> **Note**: If Android Studio shows unresolved `to.holepunch.bare.kit` imports right after cloning, run a build once (`./gradlew assembleDebug`) — the BareKit download happens at build time, not during Gradle sync.
-
-### Building from Terminal
+Clone this repository and build it. Nothing else is cloned and nothing is run by hand.
 
 ```bash
+git clone https://github.com/tetherto/wdk-starter-kotlin.git
+cd wdk-starter-kotlin
 ./gradlew assembleDebug
 ```
 
-To install on a connected device:
+To install on a connected device or emulator:
 
 ```bash
 ./gradlew installDebug
 ```
 
+The first build takes about a minute, the next ones seconds: the plugin installs the WDK toolchain and the wallet packages with npm into `.wdk/` and generates the worklet (Kotlin code, a JavaScript bundle and native addons) into the app. Later builds skip this until `wdk.config.js`, the engine or the plugin version changes.
+
+### How the app gets the core
+
+Three pieces, all in this repository:
+
+1. **`settings.gradle`** names JitPack twice, because both the plugin and the libraries are published there. JitPack serves the plugin under the group of its repository, so one mapping tells Gradle where the plugin id lives:
+
+   ```groovy
+   pluginManagement {
+       repositories {
+           google()
+           mavenCentral()
+           gradlePluginPortal()
+           maven { url = 'https://jitpack.io' }
+       }
+       resolutionStrategy {
+           eachPlugin {
+               if (requested.id.id == 'to.tether.wdk.core') {
+                   useModule("com.github.tetherto.wdk-core-kotlin:plugin:${requested.version}")
+               }
+           }
+       }
+   }
+   dependencyResolutionManagement {
+       repositories {
+           google()
+           mavenCentral()
+           maven { url = 'https://jitpack.io' }
+       }
+   }
+   ```
+
+2. **The plugin** is applied in the app module. Its version is the version of the core; the plugin adds `wdk-core-kotlin` and the Bare libraries it was tested with, so the app has no dependency line for them.
+
+   ```groovy
+   // build.gradle
+   plugins {
+       id 'to.tether.wdk.core' version 'v1.0.0-beta.1' apply false
+   }
+
+   // app/build.gradle
+   plugins {
+       id 'com.android.application'
+       id 'to.tether.wdk.core'
+   }
+   ```
+
+3. **`wdk.config.js`** at the root lists the wallets of the worklet. Its keys are the network names the app passes to `WdkCore`:
+
+   ```javascript
+   module.exports = {
+     networks: {
+       sepolia: { package: '@tetherto/wdk-wallet-evm' },
+       bitcoin: { package: '@tetherto/wdk-wallet-btc' }
+     }
+   }
+   ```
+
+In code, one import brings the type and the factory that starts this app's worklet; the errors come from the core's package:
+
+```kotlin
+import to.tether.wdk.core.WdkError
+import to.tether.wdk.worklet.WdkCore
+
+val wdk = WdkCore(context)
+```
+
+> **Wallet package versions.** The wallet packages named in `wdk.config.js` are installed at their newest version when the worklet is first generated, and `.wdk/` is not committed. This starter is also how we check that new wallet releases work on Android, so it follows them on purpose. Everything else in the worklet (the runtime and its native addons) is held by the lockfile of the core version. The versions a build used are in `.wdk/package-lock.json`; an app that ships to users should keep a copy of that file with every release. See "Options" and "Known limitations" in the README of `wdk-core-kotlin`.
+
+### Node.js
+
+The plugin looks for `node` and `npm` in `wdk.nodeDir`, then on the `PATH` of the build, then on the `PATH` of your login shell, so a build started from Android Studio finds a Node.js installed with nvm. If it finds none, the build fails with a message that names the option:
+
+```bash
+./gradlew assembleDebug -Pwdk.nodeDir=/path/to/node/bin
+```
+
 ### Build Options
 
-`-P` properties passed to the starter's `./gradlew` also reach the `wdk-core-kotlin` module, because `settings.gradle` includes it as a plain multi-project Gradle include (`include ':wdk-core-kotlin'` with its `projectDir` pointing at `../wdk-core-kotlin`).
+| Option | Meaning |
+|--------|---------|
+| `-Pwdk.engine=quickjs` | Builds the worklet for QuickJS in place of V8, the default. Both are supported; see below for what differs. Switching needs no clean build. |
+| `-Pwdk.nodeDir=<path>` | The folder that holds `node` and `npm`. |
+| `wdk { bareKitVersion = '…' }` in `app/build.gradle` | Another version of `bare-kit-kotlin` than the one the core was tested with. The same exists for `bareStowHostVersion` and `bareRpcVersion`. This starter sets none of them: it takes the tested versions through the core version it pins. |
 
-| Property | Meaning |
-|----------|---------|
-| `-PbareKitTag=<tag>` | Pin a BareKit release. Default: the newest BareKit 2.x release (v2.5.5 at the time of writing). The value must be a `v2.<minor>.<patch>` tag; anything else is rejected with a message pointing to [tetherto/wdk-worklet-bundler#84](https://github.com/tetherto/wdk-worklet-bundler/issues/84) (phase 3b). |
-| `-PbareKitDir=<path>` | Use a pre-provisioned BareKit copy (jar + JNI libraries) instead of downloading one, including your own BareKit build. The directory is never downloaded into or overwritten; the build fails if `classes.jar` is missing there. QuickJS was validated on the core on 2026-11-16 and is not recommended; engine-specific issues are yours to own. JSC on Android has not been tried. See the [core README, Step 2](https://github.com/tetherto/wdk-core-kotlin#step-2-barekit-android-runtime-fetched-automatically). |
-| `-PbareKitSha256=<hex>` | Expected SHA-256 of BareKit's `prebuilds.zip`. Default: the digest GitHub reports for the release asset. That digest catches a corrupted or substituted download, but it follows the asset if the release itself is changed on GitHub; pass the hash of an archive you verified to pin exactly that one (for example as `bareKitSha256=<hex>` in this repository's root `gradle.properties`). |
+The APK holds the worklet for `arm64-v8a` and `x86_64`.
 
-Delete `../wdk-core-kotlin/libs/bare-kit/` to force a re-fetch, for example after changing `-PbareKitTag`.
-
-The core's `js/wdk.config.js` keeps `convertEsmToCjs: true`, and its `js/package.json` pins the bundler, `pear-wrk-wdk`, and a `bare-node-runtime` 1.5.0 override. The ESM-to-CJS conversion is harmless on V8 (the only engine the core ships) and is kept so the same bundle also runs on CJS-only engines. The pins are what the starter actually depends on: dropping the `bare-node-runtime` override makes the worklet abort on its first request with `ADDON_NOT_FOUND`, and bundle validation errors come from dependency drift, not from `convertEsmToCjs`.
+**QuickJS.** Every flow of this app gives the same results on QuickJS as on V8 (run on 2026-12-02 on an Android 16 emulator). Two differences were measured: creating or importing a wallet takes about 1.3 s longer, and each time the worklet is started again in the same process about 47 MB of memory stay in use, against about 1 MB on V8. An app normally runs one worklet per process, so this shows only after repeated restarts; it is listed under [Known Limitations](#known-limitations).
 
 ### Starting the Emulator
 
@@ -93,18 +146,11 @@ emulator -list-avds
 emulator -avd Pixel_9 &
 ```
 
-Wait for the emulator to finish booting, then install the app:
+Wait for the emulator to finish booting, then install and launch the app:
 
 ```bash
 adb wait-for-device
 ./gradlew installDebug
-```
-
-### Running the App
-
-Launch the app on the emulator (or a connected device):
-
-```bash
 adb shell monkey -p to.tether.wdk.starter -c android.intent.category.LAUNCHER 1
 ```
 
@@ -116,6 +162,35 @@ The app follows MVVM with Jetpack Compose:
 - **Screens.kt** contains all screen composables (Welcome, Create, Import, Home, Send, Receive, Sign)
 - **Components.kt** contains shared UI components (buttons, cards, QR code, seed cells)
 - **MainActivity.kt** sets up the dark theme and hosts the app
+- **`app/src/debug/`** holds what only debug builds have (see [Debug tools](#debug-tools))
+
+## How the app uses the core
+
+These are the parts worth copying into your own app. All of them are in `WalletViewModel.kt`.
+
+- **Deadlines.** Reads (`getAddress`, `getBalance`, fee quotes, sign, verify) take the core's 30 s deadline. The core gives no deadline to calls that change the wallet, so the app puts its own 30 s around opening the wallet (`openWallet`) and passes 60 s to a send. A passed deadline is shown as "timed out".
+- **Cancel.** The loading overlay has a Cancel that cancels the coroutine of the operation. What the operation had not saved yet is dropped.
+- **A worklet that stopped.** When a call fails because the worklet stopped (`WdkError.WorkletStopped`) or because a new worklet has no wallet yet (`WdkError.Worklet` with code `WDK_MANAGER_INIT`), the app opens the saved wallet again and repeats the call once (`withWallet`). A send is the exception: it is not repeated.
+- **A send with no answer.** When a send times out or the worklet stops under it, the transaction may still have gone out. The app shows it as "Not confirmed" and does not send it again; check the explorer first.
+- **Opening the wallet.** `dispose()` is called before every `initializeWDK`: the worklet keeps what an `initializeWDK` that failed, timed out or was cancelled left on it.
+- **A saved wallet that cannot be opened.** A key that does not decrypt the seed (`DECRYPTION_FAILED`) proves the saved wallet is unusable, and the app deletes it. Any other failure stays on screen with Retry and Delete, and Create and Import are hidden until the user chose, because they would replace the saved wallet.
+- **Errors.** The app shows the name of a worklet error and, when the wallet gives one, its reason: `TransactionError (INSUFFICIENT_BALANCE): No unspent outputs available.` It never reads the message text to decide what to do.
+- **Stopping.** Kotlin has no moment when an object is released, so the app calls `shutdown()` itself: when the wallet is deleted and when the view model is cleared.
+
+### Debug tools
+
+Debug builds only; none of this is in a release build.
+
+- **Long press on the "Testnet" badge** of the Home screen kills the worklet without telling the core, as a crash would. The next call opens the wallet again.
+- **`--ei wdkReadTimeoutMs <ms>`** on the launch intent sets the deadline of every call that takes one. Zero makes each of them time out at once, with nothing sent to the worklet:
+
+  ```bash
+  adb shell am start -n to.tether.wdk.starter/.MainActivity --ei wdkReadTimeoutMs 0
+  ```
+
+- **`--ei wdkStartDelayMs <ms>`** makes the next worklet start wait first, so that the overlay stays long enough to try Cancel or the deadline of opening the wallet.
+
+Add `--activity-single-top` to change an option of the running app.
 
 ## Networks
 
@@ -124,7 +199,7 @@ The app is configured for testnet use:
 | Network | Blockchain | Provider |
 |---------|-----------|----------|
 | Sepolia | Ethereum (testnet) | ethereum-sepolia.publicnode.com |
-| Bitcoin | Bitcoin (testnet) | blockbook.tbtc-1.zelcore.io |
+| Bitcoin | Bitcoin (testnet4) | blockbook.tbtc-1.zelcore.io |
 
 ## Getting Testnet Funds
 
@@ -146,12 +221,17 @@ This starter app is a **reference implementation for integrating `wdk-core-kotli
 
 - **Key storage**: the encryption key and the encrypted seed are both stored together in Android `SharedPreferences` (`wdk_wallet`). This is not equivalent to hardware-backed key storage.
 - **Backups**: `android:allowBackup="true"` is set in the manifest. Combined with the storage choice above, both the encryption key and the encrypted seed could be included in the same Android backup (e.g. via Auto Backup or `adb backup`).
+- **Wallet packages**: the wallet packages, which hold the seed while they sign, are installed from npm at their newest version at build time, with no lockfile of this repository to pin them. See the note on wallet package versions above.
 
-Production integrations should use `EncryptedSharedPreferences` backed by the Android Keystore, and should independently review their backup policy (e.g. `android:allowBackup="false"` or explicit backup-rule exclusions) rather than relying on this starter's configuration.
+Production integrations should use `EncryptedSharedPreferences` backed by the Android Keystore, should independently review their backup policy (e.g. `android:allowBackup="false"` or explicit backup-rule exclusions) rather than relying on this starter's configuration, and should keep `.wdk/package-lock.json` of every release they ship, so that they know which wallet code it holds.
 
 ## Known Limitations
 
 - **Transaction status**: the app shows "Transaction broadcast!" once `sendTransaction` returns a hash. This confirms the transaction was successfully submitted to the network — it does **not** mean the transaction has been mined or confirmed on-chain. Always verify actual confirmation via a block explorer for anything beyond casual testing.
+- **Fee quotes on an empty wallet**: neither network can quote a fee for a wallet with no funds, so the Send screen shows "Unavailable" with the wallet's error. On Ethereum the text is the raw message of the RPC provider and changes with the provider.
+- **No network**: with no connection a balance read on Ethereum fails with the message `no address`, which is the wallet's wording for a host it could not resolve.
+- **Memory when the worklet is started again**: each new worklet in the same process leaves about 1 MB in use on V8 (about 47 MB on QuickJS). One worklet per process, the normal case, is not affected.
+- **Tested on**: Android 16 and 17 emulators (arm64, 4 KB and 16 KB pages). Android 10 to 15 and x86_64 build but were not run by us.
 
 ## License
 

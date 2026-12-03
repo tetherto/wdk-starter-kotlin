@@ -5,6 +5,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +37,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -98,14 +100,22 @@ fun NetworkPill(label: String, icon: String, isSelected: Boolean, onClick: () ->
     }
 }
 
+/**
+ * @param onLongPress What a long press on the badge does. Null in release builds, where the
+ *   badge takes no input.
+ */
 @Composable
-fun TestnetBadge() {
+fun TestnetBadge(onLongPress: (() -> Unit)? = null) {
+    val longPress = if (onLongPress == null) Modifier else Modifier.pointerInput(onLongPress) {
+        detectTapGestures(onLongPress = { onLongPress() })
+    }
     Text(
         "Testnet",
         fontSize = 11.sp,
         fontWeight = FontWeight.Bold,
         color = Color(0xFFFF9800),
         modifier = Modifier
+            .then(longPress)
             .clip(RoundedCornerShape(6.dp))
             .background(Color(0xFFFF9800).copy(alpha = 0.15f))
             .padding(horizontal = 12.dp, vertical = 4.dp)

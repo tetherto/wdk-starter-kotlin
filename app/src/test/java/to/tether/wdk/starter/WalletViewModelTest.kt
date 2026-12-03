@@ -1,5 +1,6 @@
 package to.tether.wdk.starter
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,7 +23,7 @@ class WalletViewModelTest {
     @Test
     fun treatsSeedDecryptionFailureAsUnusableCredentials() {
         // Arrange:
-        val error = WdkError.RpcError("BAD_REQUEST", "Failed to decrypt seed: Decryption failed")
+        val error = WdkError.Worklet(WdkError.Code.DECRYPTION_FAILED, "Error", "Failed to decrypt seed: Decryption failed")
 
         // Act:
         val unusable = isUnusableCredentialsError(error)
@@ -34,9 +35,9 @@ class WalletViewModelTest {
     @Test
     fun keepsCredentialsOnOtherWorkletErrors() {
         // Arrange:
-        val sameCodeOtherCause = WdkError.RpcError("BAD_REQUEST", "Invalid networks configuration")
-        val initFailure = WdkError.RpcError("WDK_MANAGER_INIT", "Failed to load WDK")
-        val transportFailure = WdkError.IpcError("Worklet closed")
+        val sameCodeOtherCause = WdkError.Worklet(WdkError.Code.BAD_REQUEST, "Error", "encryptedSeed must be a base64 string")
+        val initFailure = WdkError.Worklet(WdkError.Code.WDK_MANAGER_INIT, "Error", "Failed to load WDK")
+        val transportFailure = WdkError.WorkletStopped("WORKER_EXITED", "Worklet exited", exitCode = 1)
 
         // Act:
         val results = listOf(sameCodeOtherCause, initFailure, transportFailure).map { isUnusableCredentialsError(it) }
@@ -57,6 +58,89 @@ class WalletViewModelTest {
 
         // Assert:
         assertFalse(unusable)
+    }
+
+    @Test
+    fun opensTheWalletAgainWhenTheWorkletStoppedOrHasNoWallet() {
+        // Arrange:
+        val stopped = WdkError.WorkletStopped("WORKER_KILLED", "Worklet killed")
+        val sessionClosed = WdkError.WorkletStopped(null, "Connection closed")
+        val noWallet = WdkError.Worklet(WdkError.Code.WDK_MANAGER_INIT, "Error", "WDK not initialized")
+
+        // Act:
+        val results = listOf(stopped, sessionClosed, noWallet).map { isWalletLostError(it) }
+
+        // Assert:
+        assertTrue(results[0])
+        assertTrue(results[1])
+        assertTrue(results[2])
+    }
+
+    @Test
+    fun doesNotOpenTheWalletAgainOnOtherErrors() {
+        // Arrange:
+        val walletError = WdkError.Worklet(WdkError.Code.WALLET_ERROR, "Error", "insufficient funds")
+        val badResponse = WdkError.InvalidResponse("not JSON")
+        val notFromTheCore = IllegalStateException("WDK_MANAGER_INIT")
+
+        // Act:
+        val results = listOf(walletError, badResponse, notFromTheCore).map { isWalletLostError(it) }
+
+        // Assert:
+        assertFalse(results[0])
+        assertFalse(results[1])
+        assertFalse(results[2])
+    }
+
+    @Test
+    fun treatsASendWithNoAnswerAsNotConfirmed() {
+        // Arrange:
+        val deadlinePassed = WdkError.Timeout()
+        val workletDied = WdkError.WorkletStopped("WORKER_KILLED", "Worklet killed")
+        val rejected = WdkError.Worklet(WdkError.Code.WALLET_ERROR, "Error", "insufficient funds")
+
+        // Act:
+        val results = listOf(deadlinePassed, workletDied, rejected).map { isSendOutcomeUnknown(it) }
+
+        // Assert:
+        assertTrue(results[0])
+        assertTrue(results[1])
+        assertFalse(results[2])
+    }
+
+    @Test
+    fun showsAPassedDeadlineAsTimedOut() {
+        // Arrange:
+        val deadlinePassed = WdkError.Timeout()
+        val rejected = WdkError.Worklet(WdkError.Code.WALLET_ERROR, "Error", "insufficient funds")
+
+        // Act:
+        val texts = listOf(deadlinePassed, rejected).map { errorText(it) }
+
+        // Assert:
+        assertEquals("timed out", texts[0])
+        assertEquals("insufficient funds", texts[1])
+    }
+
+    @Test
+    fun showsTheNameAndReasonOfAWorkletError() {
+        // Arrange:
+        val withReason = WdkError.Worklet(
+            code = WdkError.Code.WALLET_ERROR,
+            name = "TransactionError",
+            message = "Not enough funds",
+            details = mapOf("reason" to WdkError.Detail.Text("INSUFFICIENT_BALANCE"))
+        )
+        val withName = WdkError.Worklet(WdkError.Code.WALLET_ERROR, "ProviderRequiredError", "No provider")
+        val plain = WdkError.Worklet(WdkError.Code.BAD_REQUEST, "Error", "Invalid mnemonic")
+
+        // Act:
+        val texts = listOf(withReason, withName, plain).map { errorText(it) }
+
+        // Assert:
+        assertEquals("TransactionError (INSUFFICIENT_BALANCE): Not enough funds", texts[0])
+        assertEquals("ProviderRequiredError: No provider", texts[1])
+        assertEquals("Invalid mnemonic", texts[2])
     }
 
     @Test
