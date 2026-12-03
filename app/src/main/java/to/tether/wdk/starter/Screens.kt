@@ -94,11 +94,29 @@ fun WelcomeScreen(vm: WalletViewModel) {
         Spacer(Modifier.height(40.dp))
 
         Column(modifier = Modifier.padding(horizontal = 12.dp)) {
-            PrimaryButton("Create new wallet", enabled = !s.isLoading) { vm.createWallet() }
-            Spacer(Modifier.height(12.dp))
-            OutlineActionButton("Import existing wallet") {
-                vm.resetImport()
-                vm.navigate(Screen.Import)
+            val restoreError = s.restoreError
+            if (restoreError != null) {
+                // Creating or importing a wallet would replace the saved one, so only these two
+                // are offered until it is opened or deleted.
+                Text(
+                    "Your saved wallet could not be opened",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(restoreError, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(16.dp))
+                PrimaryButton("Retry", enabled = !s.isLoading) { vm.restoreWallet() }
+                Spacer(Modifier.height(12.dp))
+                OutlineActionButton("Delete saved wallet") { vm.deleteWallet() }
+            } else {
+                PrimaryButton("Create new wallet", enabled = !s.isLoading) { vm.createWallet() }
+                Spacer(Modifier.height(12.dp))
+                OutlineActionButton("Import existing wallet") {
+                    vm.resetImport()
+                    vm.navigate(Screen.Import)
+                }
             }
         }
 
@@ -265,7 +283,7 @@ fun HomeScreen(vm: WalletViewModel) {
             Spacer(Modifier.width(8.dp))
             Text("WDK Wallet", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
             Spacer(Modifier.weight(1f))
-            TestnetBadge()
+            TestnetBadge(onLongPress = WorkletDebug.killWorklet?.let { { vm.killWorkletForTesting() } })
         }
 
         Column(
@@ -493,6 +511,16 @@ fun SendScreen(vm: WalletViewModel) {
                     Spacer(Modifier.weight(1f))
                     Text(vm.sendFee, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
                 }
+                vm.sendFeeError?.let { error ->
+                    Text(
+                        error,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                }
                 Divider(color = MaterialTheme.colorScheme.outline)
                 Row(modifier = Modifier.padding(vertical = 8.dp)) {
                     Text("Network", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -533,6 +561,7 @@ fun TxCard(tx: PendingTx, vm: WalletViewModel, context: Context) {
         TxStatus.PENDING -> Color(0xFFFF9800)
         TxStatus.COMPLETED -> Color(0xFF4CAF50)
         TxStatus.FAILED -> Color(0xFFEF5350)
+        TxStatus.NOT_CONFIRMED -> Color(0xFFFF9800)
     }
 
     Column(
