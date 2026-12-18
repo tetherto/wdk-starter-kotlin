@@ -3,6 +3,15 @@ pluginManagement {
         google()
         mavenCentral()
         gradlePluginPortal()
+        maven { url = 'https://jitpack.io' }
+    }
+    // JitPack serves the plugin under the group of its repository, not under the plugin id.
+    resolutionStrategy {
+        eachPlugin {
+            if (requested.id.id == 'to.tether.wdk.core') {
+                useModule("com.github.tetherto.wdk-core-kotlin:plugin:${requested.version}")
+            }
+        }
     }
 }
 
@@ -11,10 +20,10 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // wdk-core-kotlin and the Bare libraries it runs on are published here.
+        maven { url = 'https://jitpack.io' }
     }
 }
 
 rootProject.name = "wdk-starter-kotlin"
 include ':app'
-include ':wdk-core-kotlin'
-project(':wdk-core-kotlin').projectDir = new File(settingsDir, '../wdk-core-kotlin')

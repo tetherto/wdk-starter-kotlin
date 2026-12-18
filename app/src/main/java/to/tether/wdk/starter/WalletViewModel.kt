@@ -5,41 +5,102 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
-import to.tether.wdk.core.WdkCore
 import to.tether.wdk.core.WdkError
+import to.tether.wdk.worklet.WdkCore
 import java.math.BigDecimal
 import java.util.Locale
 import java.util.UUID
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+
+/** Outlives every view model, so that a worklet can still be stopped from [WalletViewModel.onCleared]. */
+private val shutdownScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
 enum class Screen { Welcome, Create, Import, Home, Send, Receive, Sign }
 enum class Network { ETH, BTC }
 
-enum class TxStatus { PENDING, COMPLETED, FAILED }
+enum class TxStatus { PENDING, COMPLETED, FAILED, NOT_CONFIRMED }
+
+/** Deadline of opening the wallet. The core gives that call none, because it changes the wallet. */
+private val OPEN_WALLET_TIMEOUT = 30.seconds
+
+/** Deadline of a send. The core gives `callMethod` none, because a method can move funds. */
+private val SEND_TIMEOUT = 60.seconds
+
+/** What a send card shows when the worklet gave no answer: the transaction may have gone out. */
+internal const val SEND_NOT_CONFIRMED_MESSAGE = "No answer from the wallet. Check the explorer before sending again."
+
+/**
+ * Tells whether a failed send may still have gone out: the worklet stopped or the deadline
+ * passed while it was handling the call, so no answer says what happened.
+ *
+ * @param error The error thrown by the send.
+ * @return `true` when the transaction must be shown as not confirmed and not sent again.
+ */
+internal fun isSendOutcomeUnknown(error: Throwable): Boolean =
+    error is WdkError.Timeout || error is WdkError.WorkletStopped
+
+/**
+ * The text of an error as the app shows it.
+ *
+ * @param error The error thrown by a call on the core.
+ * @return `"timed out"` for a passed deadline. For an error of the worklet, its message after
+ *   the name of the error and, when the wallet gives one, the reason in brackets:
+ *   `"TransactionError (INSUFFICIENT_BALANCE): ..."`. A plain `Error` with no reason is shown
+ *   by its message alone, as every other error is.
+ */
+internal fun errorText(error: Throwable): String = when (error) {
+    is WdkError.Timeout -> "timed out"
+    is WdkError.Worklet -> {
+        val reason = error.reason
+        when {
+            reason != null -> "${error.name} ($reason): ${error.message}"
+            error.name != "Error" -> "${error.name}: ${error.message}"
+            else -> error.message
+        }
+    }
+    else -> error.message ?: error.toString()
+}
 
 internal fun isValidVerificationResult(result: Any): Boolean = result is Boolean && result
-
-/** Start of the worklet's error message when the saved seed cannot be decrypted with the saved key. */
-private const val SEED_DECRYPTION_FAILURE_PREFIX = "Failed to decrypt seed"
 
 /**
  * Tells whether a failed wallet restore proves that the saved credentials are unusable.
  *
- * The worklet reports a failed decryption with the `BAD_REQUEST` code, which it also uses for
- * configuration and validation errors, so the message prefix is the only discriminator.
+ * Only `DECRYPTION_FAILED` proves it: the saved key does not decrypt the saved seed. A key or
+ * seed that is not valid base64 is answered with `BAD_REQUEST`, a code that configuration
+ * errors share, so the saved wallet is kept then and the user decides.
  *
  * @param error The error thrown while restoring the wallet.
  * @return `true` only for a seed decryption failure; `false` for every other error.
  */
 internal fun isUnusableCredentialsError(error: Throwable): Boolean =
-    error is WdkError.RpcError && error.message.startsWith(SEED_DECRYPTION_FAILURE_PREFIX)
+    error is WdkError.Worklet && error.code == WdkError.Code.DECRYPTION_FAILED
+
+/**
+ * Tells whether a failed call shows that the worklet no longer holds the wallet: it stopped, or
+ * a new worklet took its place and has no wallet yet.
+ *
+ * @param error The error thrown by a call that needs the wallet.
+ * @return `true` when opening the saved wallet again can make the call work.
+ */
+internal fun isWalletLostError(error: Throwable): Boolean =
+    error is WdkError.WorkletStopped ||
+        (error is WdkError.Worklet && error.code == WdkError.Code.WDK_MANAGER_INIT)
 
 /**
  * Tells whether a send amount is greater than zero.
@@ -82,6 +143,7 @@ data class PendingTx(
             TxStatus.PENDING -> "Pending..."
             TxStatus.COMPLETED -> "Broadcast"
             TxStatus.FAILED -> "Failed: ${error ?: "Unknown"}"
+            TxStatus.NOT_CONFIRMED -> "Not confirmed: ${error ?: "Unknown"}"
         }
 }
 
@@ -105,6 +167,9 @@ data class WalletUiState(
     val pendingTransactions: List<PendingTx> = emptyList(),
     val quotedFeeEth: String? = null,
     val quotedFeeBtc: String? = null,
+    val feeQuoteErrorEth: String? = null,
+    val feeQuoteErrorBtc: String? = null,
+    val restoreError: String? = null,
     val receiveNetwork: Network = Network.ETH,
     val signNetwork: Network = Network.ETH,
     val signMessage: String = "Login to MyDApp\nTimestamp: 1711036800\nNonce: a3f8c2",
@@ -121,6 +186,15 @@ class WalletViewModel(private val context: Context) : ViewModel() {
     private var encryptionKey = ""
     private var encryptedSeed = ""
     private var isRefreshingBalance = false
+    private val reopenLock = Mutex()
+    private var walletGeneration = 0
+
+    /** The operation the loading overlay waits for, so that its Cancel can end it. */
+    private var overlayJob: Job? = null
+
+    /** Deadline of the calls that only read: addresses, balances, fee quotes, signing and verifying. */
+    private val readTimeout: Duration
+        get() = WorkletDebug.readTimeout ?: WdkCore.DEFAULT_READ_TIMEOUT
 
     // NOTE: must be declared before the init block below — Kotlin runs property
     // initializers and init blocks in declaration order, and the restore coroutine
@@ -158,43 +232,48 @@ class WalletViewModel(private val context: Context) : ViewModel() {
         if (!savedKey.isNullOrEmpty() && !savedSeed.isNullOrEmpty()) {
             encryptionKey = savedKey
             encryptedSeed = savedSeed
-            viewModelScope.launch {
-                update { copy(isLoading = true, statusText = "Restoring wallet...") }
-                try {
-                    val wdk = getOrCreateClient()
-                    wdk.initializeWDK(encryptionKey = encryptionKey, encryptedSeed = encryptedSeed, config = wdkConfig)
-                    update { copy(isWdkInitialized = true) }
-                    try {
-                        val ethAddr = wdk.getAddress(network = "sepolia")
-                        update { copy(ethAddress = ethAddr) }
-                    } catch (e: Exception) {
-                        android.util.Log.w("WDK", "ETH address fetch failed: ${e.message}")
-                    }
-                    try {
-                        val btcAddr = wdk.getAddress(network = "bitcoin")
-                        update { copy(btcAddress = btcAddr) }
-                    } catch (e: Exception) {
-                        android.util.Log.w("WDK", "BTC address fetch failed: ${e.message}")
-                    }
-                    update { copy(currentScreen = Screen.Home, isLoading = false, statusText = "") }
-                    fetchBalance()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
+            restoreWallet()
+        }
+    }
+
+    /**
+     * Opens the saved wallet. A failure stays on the Welcome screen with Retry and Delete,
+     * except a seed that the saved key does not decrypt: that wallet is deleted.
+     */
+    fun restoreWallet() {
+        overlayJob = viewModelScope.launch {
+            update { copy(isLoading = true, statusText = "Restoring wallet...", restoreError = null) }
+            try {
+                val wdk = getOrCreateClient()
+                openWallet(wdk)
+                update { copy(isWdkInitialized = true) }
+                showAddresses(wdk)
+                update { copy(currentScreen = Screen.Home, isLoading = false, statusText = "") }
+                fetchBalance()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("WDK", "Wallet restore failed: ${describeForLog(e)}")
+                if (isUnusableCredentialsError(e)) {
+                    clearCredentials()
+                    encryptionKey = ""
+                    encryptedSeed = ""
                     update { copy(isLoading = false, statusText = "") }
-                    if (isUnusableCredentialsError(e)) {
-                        clearCredentials()
-                        encryptionKey = ""
-                        encryptedSeed = ""
-                        showToast("Failed to restore wallet: ${e.message}")
-                    } else {
-                        android.util.Log.w("WDK", "Wallet restore failed, saved credentials kept: ${e.message}")
-                        showToast("Could not restore wallet: ${e.message}. Your saved wallet was kept, restart the app to retry.")
-                    }
+                    showToast("Failed to restore wallet: ${errorText(e)}")
+                } else {
+                    update { copy(isLoading = false, statusText = "", restoreError = errorText(e)) }
                 }
             }
         }
     }
+
+    /** Everything the core says about an error, for the log. */
+    private fun describeForLog(error: Throwable): String =
+        if (error is WdkError.Worklet) {
+            "code=${error.code.value} name=${error.name} reason=${error.reason} message=${error.message}"
+        } else {
+            error.message ?: error.toString()
+        }
 
     private fun saveCredentials() {
         prefs.edit().putString("encryptionKey", encryptionKey).putString("encryptedSeed", encryptedSeed).apply()
@@ -204,8 +283,101 @@ class WalletViewModel(private val context: Context) : ViewModel() {
         prefs.edit().clear().apply()
     }
 
+    /** Takes the credentials back from what is saved, after an operation that did not finish. */
+    private fun reloadCredentials() {
+        encryptionKey = prefs.getString("encryptionKey", null).orEmpty()
+        encryptedSeed = prefs.getString("encryptedSeed", null).orEmpty()
+    }
+
+    /**
+     * Opens the wallet of the current credentials on the worklet, within [OPEN_WALLET_TIMEOUT].
+     *
+     * The worklet is cleared first: it keeps what an `initializeWDK` that failed, timed out or
+     * was cancelled left on it.
+     *
+     * @throws WdkError.Timeout If the worklet does not answer in time.
+     * @throws WdkError If the worklet rejects the credentials or the configuration.
+     */
+    private suspend fun openWallet(wdk: WdkCore) {
+        withTimeoutOrNull(OPEN_WALLET_TIMEOUT) {
+            // The first call after a worklet died may still fail; the next one starts a new worklet.
+            try { wdk.dispose() } catch (_: WdkError) {}
+            wdk.initializeWDK(encryptionKey = encryptionKey, encryptedSeed = encryptedSeed, config = wdkConfig)
+        } ?: throw WdkError.Timeout()
+    }
+
+    /** Reads both addresses into the state. One that fails is left empty and reported. */
+    private suspend fun showAddresses(wdk: WdkCore) {
+        try {
+            val ethAddr = wdk.getAddress(network = "sepolia", timeout = readTimeout)
+            update { copy(ethAddress = ethAddr) }
+        } catch (e: WdkError) {
+            android.util.Log.w("WDK", "ETH address fetch failed: ${e.message}")
+            showToast("Ethereum address: ${errorText(e)}")
+        }
+        try {
+            val btcAddr = wdk.getAddress(network = "bitcoin", timeout = readTimeout)
+            update { copy(btcAddress = btcAddr) }
+        } catch (e: WdkError) {
+            android.util.Log.w("WDK", "BTC address fetch failed: ${e.message}")
+            showToast("Bitcoin address: ${errorText(e)}")
+        }
+    }
+
+    /** Ends the operation the loading overlay waits for. What it had not saved yet is dropped. */
+    fun cancelOperation() {
+        val job = overlayJob ?: return
+        overlayJob = null
+        job.cancel()
+        reloadCredentials()
+        // A saved wallet that is not open stays in front of the user: creating or importing
+        // another one would replace it.
+        val unopenedWallet = encryptionKey.isNotEmpty() && !_state.value.isWdkInitialized
+        update { copy(isLoading = false, statusText = "", restoreError = if (unopenedWallet) "Cancelled" else null) }
+        showToast("Cancelled")
+    }
+
     private fun getOrCreateClient(): WdkCore {
-        return wdkCore ?: WdkCore(context).also { wdkCore = it }
+        return wdkCore ?: WorkletDebug.createCore(context).also { wdkCore = it }
+    }
+
+    /**
+     * Makes a call that needs the wallet. When the worklet stopped or was replaced, the saved
+     * wallet is opened again on the new worklet and the call is made once more.
+     *
+     * @param repeatAfterStop `false` for a call that may already have taken effect when the
+     *   worklet stopped under it. The wallet is still opened again, and the error is thrown.
+     * @throws WdkError If the call fails for another reason, fails again, or the wallet cannot
+     *   be opened again.
+     */
+    private suspend fun <T> withWallet(repeatAfterStop: Boolean = true, call: suspend (WdkCore) -> T): T {
+        val wdk = getOrCreateClient()
+        val generation = walletGeneration
+        try {
+            return call(wdk)
+        } catch (e: WdkError) {
+            if (!isWalletLostError(e)) throw e
+            reopenWallet(wdk, generation)
+            if (e is WdkError.WorkletStopped && !repeatAfterStop) throw e
+        }
+        return call(wdk)
+    }
+
+    /** Opens the saved wallet on the current worklet, unless another call did so since [seenGeneration]. */
+    private suspend fun reopenWallet(wdk: WdkCore, seenGeneration: Int) = reopenLock.withLock {
+        if (walletGeneration != seenGeneration) return@withLock
+        android.util.Log.w("WDK", "The worklet lost the wallet, opening it again")
+        openWallet(wdk)
+        walletGeneration++
+        android.util.Log.i("WDK", "Wallet open again")
+    }
+
+    /** Debug builds only: kills the worklet, to show that the app opens the wallet again. */
+    fun killWorkletForTesting() {
+        val kill = WorkletDebug.killWorklet ?: return
+        kill()
+        android.util.Log.w("WDK", "Debug: worklet killed")
+        showToast("Debug: worklet killed")
     }
 
     private fun update(transform: WalletUiState.() -> WalletUiState) {
@@ -227,7 +399,7 @@ class WalletViewModel(private val context: Context) : ViewModel() {
     }
 
     fun createWallet() {
-        viewModelScope.launch {
+        overlayJob = viewModelScope.launch {
             update { copy(isLoading = true, statusText = "Generating seed phrase...") }
             try {
                 val wdk = getOrCreateClient()
@@ -242,41 +414,33 @@ class WalletViewModel(private val context: Context) : ViewModel() {
                 val words = mnemonic.trim().split(" ")
                 saveCredentials()
                 update { copy(seedPhrase = words, currentScreen = Screen.Create, isLoading = false, statusText = "") }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                reloadCredentials()
                 update { copy(isLoading = false, statusText = "") }
-                showToast("Error: ${e.message}")
+                showToast("Error: ${errorText(e)}")
             }
         }
     }
 
     fun confirmSeedAndInitialize() {
-        viewModelScope.launch {
+        overlayJob = viewModelScope.launch {
             update { copy(isLoading = true, statusText = "Initializing wallet...") }
             val wdk = getOrCreateClient()
             try {
-                wdk.initializeWDK(
-                    encryptionKey = encryptionKey,
-                    encryptedSeed = encryptedSeed,
-                    config = wdkConfig
-                )
+                openWallet(wdk)
                 update { copy(isWdkInitialized = true) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                showToast("WDK init failed: ${e.message}")
+                // The seed stays on screen, so the user can try again.
+                update { copy(isLoading = false, statusText = "") }
+                showToast("WDK init failed: ${errorText(e)}")
+                return@launch
             }
 
-            try {
-                val ethAddr = wdk.getAddress(network = "sepolia")
-                update { copy(ethAddress = ethAddr) }
-            } catch (e: Exception) {
-                android.util.Log.w("WDK", "ETH address fetch failed: ${e.message}")
-            }
-            try {
-                val btcAddr = wdk.getAddress(network = "bitcoin")
-                update { copy(btcAddress = btcAddr) }
-            } catch (e: Exception) {
-                android.util.Log.w("WDK", "BTC address fetch failed: ${e.message}")
-            }
-
+            showAddresses(wdk)
             update { copy(currentScreen = Screen.Home, isLoading = false, statusText = "") }
             fetchBalance()
             fetchFeeQuotes()
@@ -308,38 +472,29 @@ class WalletViewModel(private val context: Context) : ViewModel() {
         update { copy(importError = false) }
 
         val mnemonic = words.joinToString(" ")
-        viewModelScope.launch {
+        overlayJob = viewModelScope.launch {
             update { copy(isLoading = true, statusText = "Importing wallet...") }
             val wdk = getOrCreateClient()
             try {
                 val result = wdk.getSeedAndEntropyFromMnemonic(mnemonic = mnemonic)
                 encryptionKey = result.encryptionKey
                 encryptedSeed = result.encryptedSeedBuffer
+
+                openWallet(wdk)
+                // Saved only now: an import that fails or is cancelled leaves no wallet behind.
                 saveCredentials()
-
-                wdk.initializeWDK(
-                    encryptionKey = encryptionKey,
-                    encryptedSeed = encryptedSeed,
-                    config = wdkConfig
-                )
                 update { copy(isWdkInitialized = true) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                showToast("Import failed: ${e.message}")
+                android.util.Log.w("WDK", "Import failed: ${describeForLog(e)}")
+                reloadCredentials()
+                update { copy(isLoading = false, statusText = "") }
+                showToast("Import failed: ${errorText(e)}")
+                return@launch
             }
 
-            try {
-                val ethAddr = wdk.getAddress(network = "sepolia")
-                update { copy(ethAddress = ethAddr) }
-            } catch (e: Exception) {
-                android.util.Log.w("WDK", "ETH address fetch failed: ${e.message}")
-            }
-            try {
-                val btcAddr = wdk.getAddress(network = "bitcoin")
-                update { copy(btcAddress = btcAddr) }
-            } catch (e: Exception) {
-                android.util.Log.w("WDK", "BTC address fetch failed: ${e.message}")
-            }
-
+            showAddresses(wdk)
             update { copy(currentScreen = Screen.Home, isLoading = false, statusText = "") }
             fetchBalance()
             fetchFeeQuotes()
@@ -351,17 +506,27 @@ class WalletViewModel(private val context: Context) : ViewModel() {
         isRefreshingBalance = true
         viewModelScope.launch {
             try {
-                try {
-                    val ethBal = wdkCore!!.getBalance(network = "sepolia")
-                    update { copy(ethBalance = ethBal) }
-                } catch (e: Exception) {
-                    android.util.Log.w("WDK", "ETH balance fetch failed: ${e.message}")
+                // An address that timed out when the wallet was opened is read again here.
+                if (_state.value.ethAddress.isEmpty() || _state.value.btcAddress.isEmpty()) {
+                    showAddresses(getOrCreateClient())
                 }
                 try {
-                    val btcBal = wdkCore!!.getBalance(network = "bitcoin")
+                    val ethBal = withWallet { it.getBalance(network = "sepolia", timeout = readTimeout) }
+                    update { copy(ethBalance = ethBal) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("WDK", "ETH balance fetch failed: ${e.message}")
+                    if (e is WdkError.Timeout) showToast("ETH balance: timed out")
+                }
+                try {
+                    val btcBal = withWallet { it.getBalance(network = "bitcoin", timeout = readTimeout) }
                     update { copy(btcBalance = btcBal) }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     android.util.Log.w("WDK", "BTC balance fetch failed: ${e.message}")
+                    if (e is WdkError.Timeout) showToast("BTC balance: timed out")
                 }
             } finally {
                 isRefreshingBalance = false
@@ -371,39 +536,50 @@ class WalletViewModel(private val context: Context) : ViewModel() {
 
     fun fetchFeeQuotes() {
         if (!_state.value.isWdkInitialized || wdkCore == null) return
-        val wdk = wdkCore!!
         val zeroPadAddress = "0x0000000000000000000000000000000000000000"
         val btcAddr = _state.value.btcAddress.ifEmpty { "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx" }
 
         viewModelScope.launch {
             try {
                 val ethArgs = """{"to":"$zeroPadAddress","value":"1000"}"""
-                val ethResult = wdk.callMethod(
-                    methodName = "quoteSendTransaction",
-                    network = "sepolia",
-                    accountIndex = 0,
-                    args = ethArgs
-                )
+                val ethResult = withWallet {
+                    it.callMethod(
+                        methodName = "quoteSendTransaction",
+                        network = "sepolia",
+                        accountIndex = 0,
+                        args = ethArgs,
+                        timeout = readTimeout
+                    )
+                }
                 val fee = extractFee(ethResult)
-                update { copy(quotedFeeEth = fee) }
+                update { copy(quotedFeeEth = fee, feeQuoteErrorEth = null) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                android.util.Log.w("WDK", "ETH fee quote failed: ${e.message}")
+                android.util.Log.w("WDK", "ETH fee quote failed: ${describeForLog(e)}")
+                update { copy(feeQuoteErrorEth = errorText(e)) }
             }
         }
 
         viewModelScope.launch {
             try {
                 val btcArgs = """{"to":"$btcAddr","value":"1000","confirmationTarget":1}"""
-                val btcResult = wdk.callMethod(
-                    methodName = "quoteSendTransaction",
-                    network = "bitcoin",
-                    accountIndex = 0,
-                    args = btcArgs
-                )
+                val btcResult = withWallet {
+                    it.callMethod(
+                        methodName = "quoteSendTransaction",
+                        network = "bitcoin",
+                        accountIndex = 0,
+                        args = btcArgs,
+                        timeout = readTimeout
+                    )
+                }
                 val fee = extractFee(btcResult)
-                update { copy(quotedFeeBtc = fee) }
+                update { copy(quotedFeeBtc = fee, feeQuoteErrorBtc = null) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                android.util.Log.w("WDK", "BTC fee quote failed: ${e.message}")
+                android.util.Log.w("WDK", "BTC fee quote failed: ${describeForLog(e)}")
+                update { copy(feeQuoteErrorBtc = errorText(e)) }
             }
         }
     }
@@ -514,19 +690,32 @@ class WalletViewModel(private val context: Context) : ViewModel() {
         viewModelScope.launch {
             try {
                 val argsJson = """{"to":"$address","value":"$valueInSmallestUnit"}"""
-                val result = wdkCore!!.callMethod(
-                    methodName = "sendTransaction",
-                    network = networkRpc,
-                    accountIndex = 0,
-                    args = argsJson
-                )
+                // A send that was in flight when the worklet stopped may have gone out, so it is
+                // not made a second time.
+                val result = withWallet(repeatAfterStop = false) {
+                    it.callMethod(
+                        methodName = "sendTransaction",
+                        network = networkRpc,
+                        accountIndex = 0,
+                        args = argsJson,
+                        timeout = WorkletDebug.readTimeout ?: SEND_TIMEOUT
+                    )
+                }
                 val hash = extractTxHash(result)
                 updateTx(txId, TxStatus.COMPLETED, hash = hash)
                 showToast("Transaction broadcast!", success = true)
                 fetchBalance()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                updateTx(txId, TxStatus.FAILED, error = e.message)
-                showToast("Send failed: ${e.message}")
+                if (isSendOutcomeUnknown(e)) {
+                    updateTx(txId, TxStatus.NOT_CONFIRMED, error = SEND_NOT_CONFIRMED_MESSAGE)
+                    showToast("Not confirmed: ${errorText(e)}")
+                } else {
+                    android.util.Log.w("WDK", "Send failed: ${describeForLog(e)}")
+                    updateTx(txId, TxStatus.FAILED, error = errorText(e))
+                    showToast("Send failed: ${errorText(e)}")
+                }
             }
         }
     }
@@ -565,20 +754,25 @@ class WalletViewModel(private val context: Context) : ViewModel() {
         update { copy(verifyResult = null) }
 
         val network = if (_state.value.signNetwork == Network.ETH) "sepolia" else "bitcoin"
-        viewModelScope.launch {
+        overlayJob = viewModelScope.launch {
             update { copy(isLoading = true, statusText = "Signing message...") }
             try {
-                val result = wdkCore!!.callMethod(
-                    methodName = "sign",
-                    network = network,
-                    accountIndex = 0,
-                    args = jsonEncodeString(message)
-                )
+                val result = withWallet {
+                    it.callMethod(
+                        methodName = "sign",
+                        network = network,
+                        accountIndex = 0,
+                        args = jsonEncodeString(message),
+                        timeout = readTimeout
+                    )
+                }
                 update { copy(signResult = result.toString(), currentScreen = Screen.Sign, isLoading = false, statusText = "") }
                 showToast("Message signed successfully", success = true)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 update { copy(isLoading = false, statusText = "") }
-                showToast("Sign failed: ${e.message}")
+                showToast("Sign failed: ${errorText(e)}")
             }
         }
     }
@@ -593,44 +787,48 @@ class WalletViewModel(private val context: Context) : ViewModel() {
         }
 
         val network = if (_state.value.signNetwork == Network.ETH) "sepolia" else "bitcoin"
-        viewModelScope.launch {
+        overlayJob = viewModelScope.launch {
             update { copy(isLoading = true, statusText = "Verifying signature...") }
             try {
                 val argsArray = JSONArray().apply {
                     put(message)
                     put(signature)
                 }
-                val result = wdkCore!!.callMethod(
-                    methodName = "verify",
-                    network = network,
-                    accountIndex = 0,
-                    args = argsArray.toString()
-                )
+                val result = withWallet {
+                    it.callMethod(
+                        methodName = "verify",
+                        network = network,
+                        accountIndex = 0,
+                        args = argsArray.toString(),
+                        timeout = readTimeout
+                    )
+                }
                 val valid = isValidVerificationResult(result)
                 update { copy(verifyResult = valid, isLoading = false, statusText = "") }
                 showToast(if (valid) "Signature is valid" else "Signature is invalid", success = valid)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 update { copy(verifyResult = false, isLoading = false, statusText = "") }
-                showToast("Verify failed: ${e.message}")
+                showToast("Verify failed: ${errorText(e)}")
             }
         }
     }
 
     fun deleteWallet() {
-        viewModelScope.launch {
-            try { wdkCore?.dispose() } catch (_: Exception) {}
-            val old = wdkCore
-            wdkCore = null
-            encryptionKey = ""
-            encryptedSeed = ""
-            clearCredentials()
-            update {
-                WalletUiState()
-            }
-            showToast("Wallet deleted")
-            withContext(kotlinx.coroutines.Dispatchers.IO) {
-                try { old?.close() } catch (_: Exception) {}
-            }
+        overlayJob?.cancel()
+        overlayJob = null
+        val old = wdkCore
+        wdkCore = null
+        encryptionKey = ""
+        encryptedSeed = ""
+        clearCredentials()
+        update { WalletUiState() }
+        showToast("Wallet deleted")
+        // The saved wallet is gone at once, also when the worklet does not answer. Stopping the
+        // worklet wipes the seed it holds.
+        shutdownScope.launch {
+            try { old?.shutdown() } catch (_: Exception) {}
         }
     }
 
@@ -674,14 +872,20 @@ class WalletViewModel(private val context: Context) : ViewModel() {
         get() {
             val s = _state.value
             return if (s.sendNetwork == Network.ETH) {
-                val feeWei = s.quotedFeeEth?.let { BigDecimal(it) } ?: return "Estimating..."
+                val feeWei = s.quotedFeeEth?.let { BigDecimal(it) }
+                    ?: return if (s.feeQuoteErrorEth != null) "Unavailable" else "Estimating..."
                 val gwei = feeWei.divide(BigDecimal("1000000000"))
                 "~${gwei.toPlainString()} Gwei"
             } else {
-                val feeSats = s.quotedFeeBtc?.let { BigDecimal(it) } ?: return "Estimating..."
+                val feeSats = s.quotedFeeBtc?.let { BigDecimal(it) }
+                    ?: return if (s.feeQuoteErrorBtc != null) "Unavailable" else "Estimating..."
                 "~${feeSats.toPlainString()} sats"
             }
         }
+
+    /** Why the fee of the selected network could not be quoted, or null. */
+    val sendFeeError: String?
+        get() = if (_state.value.sendNetwork == Network.ETH) _state.value.feeQuoteErrorEth else _state.value.feeQuoteErrorBtc
 
     val sendNetworkLabel: String
         get() = if (_state.value.sendNetwork == Network.ETH) "Ethereum Sepolia" else "Bitcoin Testnet"
@@ -711,7 +915,12 @@ class WalletViewModel(private val context: Context) : ViewModel() {
 
     override fun onCleared() {
         super.onCleared()
-        wdkCore?.close()
+        // shutdown() suspends and viewModelScope is already cancelled here, so the worklet is
+        // stopped on a scope that outlives the view model.
+        val core = wdkCore ?: return
+        shutdownScope.launch {
+            try { core.shutdown() } catch (_: Exception) {}
+        }
     }
 
     class Factory(private val context: Context) : ViewModelProvider.Factory {

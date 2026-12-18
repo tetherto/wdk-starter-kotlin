@@ -1,10 +1,12 @@
 package to.tether.wdk.starter
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -49,6 +51,7 @@ private val WdkDarkColors = darkColorScheme(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WorkletDebug.readLaunchOptions(intent)
         enableEdgeToEdge()
         setContent {
             MaterialTheme(colorScheme = WdkDarkColors) {
@@ -58,6 +61,11 @@ class MainActivity : ComponentActivity() {
                 WdkApp(vm)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        WorkletDebug.readLaunchOptions(intent)
     }
 }
 
@@ -108,6 +116,17 @@ fun WdkApp(vm: WalletViewModel) {
                             fontWeight = FontWeight.SemiBold
                         )
                     }
+                    Spacer(Modifier.size(16.dp))
+                    Text(
+                        "Cancel",
+                        color = MaterialTheme.colorScheme.primary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { vm.cancelOperation() }
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
                 }
             }
         }
