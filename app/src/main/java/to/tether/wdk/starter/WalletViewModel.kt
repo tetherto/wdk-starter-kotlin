@@ -36,6 +36,45 @@ internal const val SEED_WORD_COUNT = 12
 internal fun parseSeedPhrase(text: String): List<String>? =
     text.trim().lowercase().split("\\s+".toRegex()).takeIf { it.size == SEED_WORD_COUNT }
 
+private val ETH_ADDRESS = "0x[0-9a-fA-F]{40}".toRegex()
+
+/** Testnet SegWit addresses (`tb1...`), in lowercase. */
+private val BTC_TESTNET_SEGWIT_ADDRESS = "tb1[02-9ac-hj-np-z]{39,59}".toRegex()
+
+/** Testnet legacy addresses (`m...`, `n...` and `2...`). */
+private val BTC_TESTNET_LEGACY_ADDRESS = "[mn2][1-9A-HJ-NP-Za-km-z]{25,34}".toRegex()
+
+/**
+ * Tells whether an address has the format of the network it is sent on.
+ *
+ * Only the prefix, the length and the characters are checked, not the checksum.
+ *
+ * @param address The address, without surrounding spaces.
+ * @param network The network the transaction is sent on.
+ * @return `true` if the format matches; `false` otherwise.
+ */
+internal fun hasAddressFormat(address: String, network: Network): Boolean = when (network) {
+    Network.ETH -> ETH_ADDRESS.matches(address)
+    // A SegWit address may be all uppercase, as in QR codes, but never mixed.
+    Network.BTC -> BTC_TESTNET_LEGACY_ADDRESS.matches(address) ||
+        BTC_TESTNET_SEGWIT_ADDRESS.matches(if (address == address.uppercase()) address.lowercase() else address)
+}
+
+/**
+ * Builds the JSON arguments of `sendTransaction` and `quoteSendTransaction`.
+ *
+ * @param to The recipient address. It is escaped, so it can never add or replace other fields.
+ * @param value The amount, in the smallest unit (wei or satoshis).
+ * @param confirmationTarget The number of blocks to confirm in, or `null` to leave the field out.
+ * @return The arguments as a JSON string.
+ */
+internal fun transactionArgs(to: String, value: String, confirmationTarget: Int? = null): String =
+    JSONObject()
+        .put("to", to)
+        .put("value", value)
+        .apply { if (confirmationTarget != null) put("confirmationTarget", confirmationTarget) }
+        .toString()
+
 internal fun isValidVerificationResult(result: Any): Boolean = result is Boolean && result
 
 /** Start of the worklet's error message when the saved seed cannot be decrypted with the saved key. */
@@ -389,7 +428,7 @@ class WalletViewModel(private val context: Context) : ViewModel() {
 
         viewModelScope.launch {
             try {
-                val ethArgs = """{"to":"$zeroPadAddress","value":"1000"}"""
+                val ethArgs = transactionArgs(to = zeroPadAddress, value = "1000")
                 val ethResult = wdk.callMethod(
                     methodName = "quoteSendTransaction",
                     network = "sepolia",
@@ -405,7 +444,7 @@ class WalletViewModel(private val context: Context) : ViewModel() {
 
         viewModelScope.launch {
             try {
-                val btcArgs = """{"to":"$btcAddr","value":"1000","confirmationTarget":1}"""
+                val btcArgs = transactionArgs(to = btcAddr, value = "1000", confirmationTarget = 1)
                 val btcResult = wdk.callMethod(
                     methodName = "quoteSendTransaction",
                     network = "bitcoin",
@@ -490,6 +529,11 @@ class WalletViewModel(private val context: Context) : ViewModel() {
             return
         }
 
+        if (!hasAddressFormat(address, s.sendNetwork)) {
+            showToast("Invalid $sendNetworkLabel address")
+            return
+        }
+
         val decimals = if (s.sendNetwork == Network.ETH) 18 else 8
         val valueInSmallestUnit = toSmallestUnit(amount, decimals) ?: run {
             showToast("Invalid amount")
@@ -525,7 +569,7 @@ class WalletViewModel(private val context: Context) : ViewModel() {
 
         viewModelScope.launch {
             try {
-                val argsJson = """{"to":"$address","value":"$valueInSmallestUnit"}"""
+                val argsJson = transactionArgs(to = address, value = valueInSmallestUnit)
                 val result = wdkCore!!.callMethod(
                     methodName = "sendTransaction",
                     network = networkRpc,
@@ -557,16 +601,6 @@ class WalletViewModel(private val context: Context) : ViewModel() {
         update { copy(pendingTransactions = txList) }
     }
 
-    private fun jsonEncodeString(value: String): String {
-        val escaped = value
-            .replace("\\", "\\\\")
-            .replace("\"", "\\\"")
-            .replace("\n", "\\n")
-            .replace("\r", "\\r")
-            .replace("\t", "\\t")
-        return "\"$escaped\""
-    }
-
     fun doSign() {
         val message = _state.value.signMessage.trim()
         if (message.isEmpty()) return
@@ -584,7 +618,7 @@ class WalletViewModel(private val context: Context) : ViewModel() {
                     methodName = "sign",
                     network = network,
                     accountIndex = 0,
-                    args = jsonEncodeString(message)
+                    args = JSONObject.quote(message)
                 )
                 update { copy(signResult = result.toString(), currentScreen = Screen.Sign, isLoading = false, statusText = "") }
                 showToast("Message signed successfully", success = true)

@@ -1,5 +1,6 @@
 package to.tether.wdk.starter
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -167,5 +168,77 @@ class WalletViewModelTest {
 
         // Assert:
         parsed.forEach { assertNull(it) }
+    }
+
+    @Test
+    fun keepsQuotesInAnAddressInsideTheAddressField() {
+        // Arrange:
+        val address = "0x1\",\"value\":\"999\",\"data\":\"0xff"
+
+        // Act:
+        val args = JSONObject(transactionArgs(to = address, value = "1000"))
+
+        // Assert:
+        assertEquals(setOf("to", "value"), args.keySet())
+        assertEquals(address, args.getString("to"))
+        assertEquals("1000", args.getString("value"))
+    }
+
+    @Test
+    fun addsTheConfirmationTargetAsANumber() {
+        // Arrange:
+        val target = 1
+
+        // Act:
+        val args = JSONObject(transactionArgs(to = "tb1q", value = "1000", confirmationTarget = target))
+
+        // Assert:
+        assertEquals(target, args.get("confirmationTarget"))
+        assertEquals("1000", args.get("value"))
+    }
+
+    @Test
+    fun acceptsAddressesOfTheSelectedNetwork() {
+        // Arrange:
+        val ethAddress = "0x52908400098527886E0F7030069857D2E4169EE7"
+        val btcAddresses = listOf(
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "TB1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KXPJZSX",
+            "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
+            "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
+            "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc",
+        )
+
+        // Act:
+        val eth = hasAddressFormat(ethAddress, Network.ETH)
+        val btc = btcAddresses.map { hasAddressFormat(it, Network.BTC) }
+
+        // Assert:
+        assertTrue(eth)
+        btc.forEach { assertTrue(it) }
+    }
+
+    @Test
+    fun rejectsOtherTextAndAddressesOfOtherNetworks() {
+        // Arrange:
+        val ethAddress = "0x52908400098527886E0F7030069857D2E4169EE7"
+        val btcAddress = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+        val notEth = listOf("", btcAddress, ethAddress.dropLast(1), ethAddress + "0", "$ethAddress\",\"value\":\"1")
+        val notBtc = listOf(
+            "",
+            ethAddress,
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+            "Tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "$btcAddress\",\"value\":\"1",
+        )
+
+        // Act:
+        val eth = notEth.map { hasAddressFormat(it, Network.ETH) }
+        val btc = notBtc.map { hasAddressFormat(it, Network.BTC) }
+
+        // Assert:
+        eth.forEach { assertFalse(it) }
+        btc.forEach { assertFalse(it) }
     }
 }

@@ -44,6 +44,8 @@ dependencies {
     implementation project(':wdk-core-kotlin')
 
     testImplementation 'junit:junit:4.13.2'
+    // Unit tests run without Android, where org.json is only a stub that throws.
+    testImplementation 'org.json:json:20261213'
 
     implementation platform('androidx.compose:compose-bom:2024.02.00')
     implementation 'androidx.core:core-ktx:1.12.0'
